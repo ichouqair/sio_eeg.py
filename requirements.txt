@@ -1,0 +1,138 @@
+# sio_eeg.py
+# EEG (EDF) -> phase phi_i(t) -> SIO traces y_i(t)  (EEG-like output)
+
+import argparse
+import numpy as np
+import mne
+import matplotlib.pyplot as plt
+from scipy.signal import hilbert, butter, filtfilt
+
+
+def bandpass_filter(data, sfreq, f_low, f_high, order=4):
+    """Zero-phase Butterworth band-pass filter. data shape: (n_ch, n_samples)."""
+    nyq = 0.5 * sfreq
+    low = f_low / nyq
+    high = f_high / nyq
+    if low <= 0 or high >= 1 or low >= high:
+        raise ValueError(f"Invalid band {f_low}-{f_high} Hz for sampling rate {sfreq} Hz")
+    b, a = butter(order, [low, high], btype="band")
+    return filtfilt(b, a, data, axis=1)
+
+
+def instantaneous_phase(data):
+    """Instantaneous phase via Hilbert transform. data shape: (n_ch, n_samples)."""
+    analytic = hilbert(data, axis=1)
+    return np.angle(analytic)
+
+
+def sio_traces_from_phase(phase, Cch_eff, block=2000):
+    """
+    Compute y_i(t) = mean_{j!=i} cos((phi_i - phi_j)/Cch_eff)
+    phase shape: (n_ch, n_samples)
+    returns y shape: (n_ch, n_samples)
+    """
+    n_ch, n_samp = phase.shape
+    y = np.zeros((n_ch, n_samp), dtype=float)
+
+    for s0 in range(0, n_samp, block):
+        s1 = min(n_samp, s0 + block)
+        ph = phase[:, s0:s1]  # (n_ch, block)
+
+        diffs = (ph[:, None, :] - ph[None, :, :]) / Cch_eff  # (n_ch, n_ch, block)
+        M = np.cos(diffs)
+
+        for i in range(n_ch):
+            M[i, i, :] = np.nan
+
+        y[:, s0:s1] = np.nanmean(M, axis=1)
+
+    return y
+
+
+def plot_traces(times, signals, title, offset=None, max_ch=16, y_label=""):
+    """EEG-style stacked traces plot."""
+    n_ch = signals.shape[0]
+    n_show = min(max_ch, n_ch)
+    sig = signals[:n_show]
+
+    if offset is None:
+        scale = np.nanstd(sig)
+        offset = 3.0 * scale if scale > 0 else 1.0
+
+    plt.figure()
+    for k in range(n_show):
+        plt.plot(times, sig[k] + k * offset, linewidth=1.0)
+    plt.xlabel("Time (s)")
+    plt.ylabel(y_label)
+    plt.title(title)
+    plt.tight_layout()
+    plt.show()
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Transform an EDF EEG file into SIO-based EEG-like traces y_i(t)."
+    )
+    p.add_argument("--edf", required=True, help="Path to EDF file, e.g. chb01_01.edf")
+    p.add_argument("--start", type=float, default=0.0, help="Start time in seconds")
+    p.add_argument("--dur", type=float, default=20.0, help="Duration in seconds")
+    p.add_argument("--band", nargs=2, type=float, default=[8.0, 12.0], help="Bandpass Hz: low high")
+    p.add_argument("--cch", type=float, default=7.8315, help="Chouqair constant C_Ch")
+    p.add_argument("--g", type=int, default=1, help="Grid index g (uses C_Ch^g)")
+    p.add_argument("--max_ch", type=int, default=16, help="Max channels to plot")
+    p.add_argument("--save_npy", default="", help="Optional: save y to .npy file")
+    p.add_argument("--save_csv", default="", help="Optional: save y to .csv file")
+    args = p.parse_args()
+
+    raw = mne.io.read_raw_edf(args.edf, preload=True, verbose=False)
+    sfreq = float(raw.info["sfreq"])
+
+    picks = mne.pick_types(raw.info, eeg=True, exclude="bads")
+    if len(picks) == 0:
+        raise RuntimeError("No EEG channels found in this EDF.")
+    raw.pick(picks)
+
+    start_samp = int(args.start * sfreq)
+    stop_samp = int((args.start + args.dur) * sfreq)
+    data, times = raw[:, start_samp:stop_samp]
+
+    f_low, f_high = float(args.band[0]), float(args.band[1])
+
+    # RAW EEG (classic trace view)
+    plot_traces(
+        times,
+        data,
+        title="RAW EEG (trace view)",
+        max_ch=args.max_ch,
+        y_label="Voltage (arbitrary offset)"
+    )
+
+    # Phase in chosen band
+    data_bp = bandpass_filter(data, sfreq, f_low, f_high)
+    phase = instantaneous_phase(data_bp)
+
+    # SIO traces y_i(t)
+    Cch_eff = (args.cch ** args.g)
+    y = sio_traces_from_phase(phase, Cch_eff)
+
+    # SIO-EEG (EEG-like trace view)
+    plot_traces(
+        times,
+        y,
+        title=f"SIO-EEG traces y_i(t) — band {f_low}-{f_high} Hz — C_Ch^g={Cch_eff:.4g}",
+        offset=2.0,  # y in [-1, 1]
+        max_ch=args.max_ch,
+        y_label="Inclusion y_i(t) (arbitrary offset)"
+    )
+
+    if args.save_npy:
+        np.save(args.save_npy, y)
+        print(f"Saved y_i(t) to: {args.save_npy}")
+
+    if args.save_csv:
+        np.savetxt(args.save_csv, y, delimiter=",")
+        print(f"Saved y_i(t) to: {args.save_csv}")
+
+
+if __name__ == "__main__":
+    main()
